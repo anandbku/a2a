@@ -1,6 +1,7 @@
 import asyncio  # noqa: I001
 import base64
 import logging
+import os
 import signal
 import uuid
 
@@ -13,15 +14,21 @@ import httpx
 import uvicorn
 
 from fastapi import FastAPI
-from agents.python.v03.pyproto import instruction_pb2
+from pyproto import instruction_pb2
 
-from a2a.client import ClientConfig, ClientFactory
+from a2a.client import Client, ClientConfig, ClientFactory
+from a2a.client.errors import A2AClientJSONRPCError
 from a2a.grpc import a2a_pb2_grpc
 from a2a.server.agent_execution import AgentExecutor, RequestContext
 from a2a.server.apps import A2AFastAPIApplication, A2ARESTFastAPIApplication
 from a2a.server.events import EventQueue
 from a2a.server.request_handlers import DefaultRequestHandler, GrpcHandler
-from a2a.server.tasks import InMemoryTaskStore, TaskUpdater
+from a2a.server.tasks import (
+    InMemoryPushNotificationConfigStore,
+    InMemoryTaskStore,
+    TaskUpdater,
+    BasePushNotificationSender,
+)
 from a2a.types import (
     AgentCapabilities,
     AgentCard,
@@ -31,13 +38,20 @@ from a2a.types import (
     FileWithBytes,
     Message,
     Part,
+    PushNotificationConfig,
     Role,
+    Task,
+    TaskState,
+    TaskStatus,
+    TaskIdParams,
     TransportProtocol,
 )
 from a2a.utils import new_agent_text_message
 
 
-logging.basicConfig(level=logging.INFO)
+log_level_str = os.environ.get('ITK_LOG_LEVEL', 'INFO').upper()
+log_level = getattr(logging, log_level_str, logging.INFO)
+logging.basicConfig(level=log_level)
 logger = logging.getLogger(__name__)
 
 
@@ -74,11 +88,146 @@ def wrap_instruction_to_request(
     )
 
 
+def _get_text_from_part(part: Any) -> str | None:
+    """Safely extracts text string from a Part object supporting protobuf, pydantic, and raw dict."""
+    if not part:
+        return None
+    if hasattr(part, 'HasField'):
+        try:
+            if part.HasField('text'):
+                return part.text
+        except ValueError:
+            pass
+    root = getattr(part, 'root', part)
+    if isinstance(root, dict):
+        return root.get('text')
+    return getattr(root, 'text', None)
+
+
+def _extract_text_from_event(event: Any) -> list[str]:
+    """Extracts text parts from an event's message in v0.3."""
+    text_parts = []
+    message = None
+    if hasattr(event, 'role') and hasattr(event, 'parts'):  # Likely a Message
+        message = event
+    elif isinstance(event, tuple):
+        for item in event:
+            if item is None:
+                continue
+
+            if hasattr(item, 'role') and hasattr(item, 'parts'):
+                message = item
+                break
+            status = getattr(item, 'status', None) or getattr(
+                getattr(item, 'status_update', None),
+                'status',
+                None,
+            )
+            if status and getattr(status, 'message', None):
+                message = status.message
+                break
+            if getattr(item, 'message', None) and hasattr(
+                item.message, 'parts'
+            ):
+                message = item.message
+                break
+
+    if message:
+        for p in message.parts:
+            p_root = getattr(p, 'root', p)
+            t = getattr(p_root, 'text', None)
+            if t:
+                text_parts.append(t)
+    return text_parts
+
+
+async def _handle_call_agent_with_resubscribe(
+    client: Client, request: Message
+) -> list[str]:
+    """Handles the send-disconnect-resubscribe flow in v0.3."""
+    results = []
+    logger.info('Executing re-subscribe behavior')
+    agen = client.send_message(request)
+    task_id = None
+
+    async for event in agen:
+        logger.info('Event before disconnect: %s', event)
+        if isinstance(event, tuple):
+            task_id = event[0].id
+        elif isinstance(event, Message):
+            pass
+
+        break
+
+    await agen.aclose()
+    logger.info('Disconnected from task %s. Now re-subscribing.', task_id)
+
+    resub_agen = client.resubscribe(TaskIdParams(id=task_id))
+
+    task_obj = None
+    finished = False
+    async for event in resub_agen:
+        logger.info('Event after re-subscribe: %s', event)
+        if (
+            isinstance(event, tuple)
+            and len(event) > 0
+            and hasattr(event[0], 'history')
+        ):
+            task_obj = event[0]
+
+        if task_obj and hasattr(task_obj, 'history'):
+            for msg in task_obj.history:
+                if str(msg.role) == '2' or 'agent' in str(msg.role).lower():
+                    for part in msg.parts:
+                        t = _get_text_from_part(part)
+                        if t and 'task-finished' in t:
+                            logger.info('Found task-finished in history, breaking loop.')
+                            results.append(t.replace('task-finished', ''))
+                            finished = True
+                            break
+                if finished:
+                    break
+        if finished:
+            break
+
+        extracted_text = _extract_text_from_event(event)
+        for text in extracted_text:
+            processed_text = text.replace('task-finished', '')
+            results.append(processed_text)
+        logger.info('Filtered text added to results: %s', results)
+        if any('task-finished' in t for t in extracted_text):
+            logger.info(
+                'Received task-finished after re-subscribe, breaking loop.'
+            )
+            finished = True
+            break
+
+    if not results and task_obj and hasattr(task_obj, 'history'):
+        logger.info('Results empty after loop, reading from history.')
+        for msg in task_obj.history:
+            if str(msg.role) == '2' or 'agent' in str(msg.role).lower():
+                for part in msg.parts:
+                    t = _get_text_from_part(part)
+                    if t:
+                        results.append(t.replace('task-finished', ''))
+
+    logger.info('Canceling task %s after retrieval.', task_id)
+    try:
+        await client.cancel_task(TaskIdParams(id=task_id))
+        logger.info('Task %s cancelled successfully.', task_id)
+    except A2AClientJSONRPCError as e:
+        logger.error('Failed to cancel task %s: %s', task_id, str(e))
+        raise
+
+    return results
+
+
 async def get_client_with_transport(
     http_client: httpx.AsyncClient,
     url: str,
     transport: TransportProtocol | str,
     streaming: bool = False,
+    push_notification_url: str | None = None,
 ) -> Any:
     """Resolves the agent card and returns an A2AClient configured with the specified transport.
 
@@ -87,6 +236,7 @@ async def get_client_with_transport(
         url: The URL pointing to the agent's well-known card endpoint.
         transport: The requested transport protocol (e.g., 'jsonrpc', 'grpc', 'http_json').
         streaming: Whether to use streaming.
+        push_notification_url: Optional URL for push notifications.
 
     Returns:
         Any: An initialized A2A client bound to the specified transport.
@@ -115,7 +265,24 @@ async def get_client_with_transport(
     config.use_client_preference = True
     config.streaming = streaming
 
+    if push_notification_url:
+        config.push_notification_configs = [
+            PushNotificationConfig(
+                url=f'{push_notification_url}/notifications',
+                token='itk-token',
+            )
+        ]
+
     return await ClientFactory.connect(url, client_config=config)
+
+
+def _should_hold(inst: instruction_pb2.Instruction) -> bool:
+    """Recursively checks if any part of the instruction requests holding the task."""
+    if inst.HasField('return_response') and inst.return_response.hold_task:
+        return True
+    if inst.HasField('steps'):
+        return any(_should_hold(step) for step in inst.steps.instructions)
+    return False
 
 
 async def handle_instruction(
@@ -155,56 +322,47 @@ async def _call_agent_func(
         call_agent_proto.agent_card_uri,
         call_agent_proto.transport,
     )
+
+    push_notification_url = None
+    if call_agent_proto.HasField('push_notification'):
+        url = call_agent_proto.push_notification.url
+        if not url:
+            raise ValueError('URL not specified in push_notification behavior')
+        push_notification_url = url
+        logger.info(
+            'Push notification URL extracted: %s', push_notification_url
+        )
+
     async with httpx.AsyncClient(timeout=30) as http_client:
         client = await get_client_with_transport(
             http_client,
             call_agent_proto.agent_card_uri,
             call_agent_proto.transport,
             streaming=call_agent_proto.streaming,
+            push_notification_url=push_notification_url,
         )
         msg = wrap_instruction_to_request(call_agent_proto.instruction)
-        async for event in client.send_message(msg):
-            logger.info('Event received: %s: %s', type(event), event)
+        if call_agent_proto.HasField('resubscribe'):
+            results = await _handle_call_agent_with_resubscribe(client, msg)
+            for result in results:
+                yield result
+        else:
+            async for event in client.send_message(msg):
+                logger.info('Event received: %s: %s', type(event), event)
 
-            message = None
-            if hasattr(event, 'role') and hasattr(
-                event, 'parts'
-            ):  # Likely a Message
-                message = event
-            elif isinstance(event, tuple):
-                for item in event:
-                    if item is None:
-                        continue
-                    if hasattr(item, 'role') and hasattr(item, 'parts'):
-                        message = item
-                        break
-                    status = getattr(item, 'status', None) or getattr(
-                        getattr(item, 'status_update', None),
-                        'status',
-                        None,
-                    )
-                    if status and getattr(status, 'message', None):
-                        message = status.message
-                        break
-                    if getattr(item, 'message', None) and hasattr(
-                        item.message, 'parts'
-                    ):
-                        message = item.message
-                        break
-
-            if message:
-                text_parts = []
-                for p in message.parts:
-                    p_root = getattr(p, 'root', p)
-                    t = getattr(p_root, 'text', None)
-                    if t:
-                        text_parts.append(t)
+                text_parts = _extract_text_from_event(event)
                 if text_parts:
                     yield '\n'.join(text_parts)
 
 
 class V03AgentExecutor(AgentExecutor):
     """Simplified AgentExecutor for ITK v0.3 logic."""
+
+    def __init__(
+        self,
+        push_config_store: InMemoryPushNotificationConfigStore | None = None,
+    ):
+        self._push_config_store = push_config_store
 
     async def execute(
         self, context: RequestContext, event_queue: EventQueue
@@ -221,7 +379,17 @@ class V03AgentExecutor(AgentExecutor):
             task_id=context.task_id or str(uuid.uuid4()),
             context_id=context.context_id or str(uuid.uuid4()),
         )
-        await task_updater.submit()
+
+        # Explicitly create the task by sending it to the queue
+        task = Task(
+            id=task_updater.task_id,
+            context_id=task_updater.context_id,
+            status=TaskStatus(state=TaskState.submitted),
+            history=[context.message] if context.message else [],
+        )
+        async with task_updater._lock:  # noqa: SLF001
+            await event_queue.enqueue_event(task)
+
         await task_updater.start_work()
 
         instruction = None
@@ -246,25 +414,88 @@ class V03AgentExecutor(AgentExecutor):
             await task_updater.failed(message=new_agent_text_message(error_msg))
             return
 
+        should_hold_task = _should_hold(instruction)
+
         try:
-            result = await handle_instruction(instruction, _call_agent_func)
+
+            async def call_agent_func_wrapper(
+                call_agent_proto: instruction_pb2.CallAgent,
+            ) -> AsyncIterator[str]:
+                if self._push_config_store and call_agent_proto.HasField(
+                    'push_notification'
+                ):
+                    url = call_agent_proto.push_notification.url
+                    if url:
+                        await self._push_config_store.set_info(
+                            task_updater.task_id,
+                            PushNotificationConfig(url=f'{url}/notifications'),
+                        )
+                        logger.info(
+                            'Saved push notification config for current task %s in executor',
+                            task_updater.task_id,
+                        )
+
+                async for event in _call_agent_func(call_agent_proto):
+                    yield event
+
+            result = await handle_instruction(
+                instruction, call_agent_func_wrapper
+            )
+            response_text = '\n'.join(result)
+            if should_hold_task:
+                logger.info(
+                    'Holding task %s as requested', task_updater.task_id
+                )
+                # Emitted event: response + task-finished
+                logger.info(
+                    'Emitting response and task-finished for held task %s',
+                    task_updater.task_id,
+                )
+                finnished_msg = new_agent_text_message(
+                    response_text + '\ntask-finished'
+                )
+                await task_updater.update_status(
+                    TaskState.working, message=finnished_msg
+                )
+                # Periodically emit status updates for up to 5 iterations (10 seconds total)
+                # to satisfy resubscribing clients, then auto-complete to prevent resource leaks!
+                try:
+                    for _ in range(5):
+                        logger.info(
+                            'Emitting periodic status update for held task %s',
+                            task_updater.task_id,
+                        )
+                        await task_updater.update_status(
+                            TaskState.working, message=finnished_msg
+                        )
+                        await asyncio.sleep(2)
+                    
+                    logger.info('Held task %s timed out, auto-completing', task_updater.task_id)
+                except asyncio.CancelledError:
+                    logger.info(
+                        'Task %s cancelled, closing event queue.',
+                        task_updater.task_id,
+                    )
+                    await event_queue.close()
+                    return
+
             response_msg = new_agent_text_message('\n'.join(result))
             await task_updater.complete(message=response_msg)
         except Exception:
             logger.exception('Instruction execution failed')
-            error_msg = 'Execution Error: instruction handling failed'
-            await task_updater.failed(message=new_agent_text_message(error_msg))
+            await task_updater.failed(message=None)
 
     async def cancel(
         self, context: RequestContext, event_queue: EventQueue
     ) -> None:
-        """Implementation of cancel request method required by AgentExecutor interface.
-
-        Args:
-            context: The request context containing the incoming message.
-            event_queue: The event queue to send responses to.
-
-        """
+        """Implementation of cancel request method required by AgentExecutor interface."""
+        logger.info('Cancel requested for task %s', context.task_id)
+        task_updater = TaskUpdater(
+            event_queue,
+            task_id=context.task_id,
+            context_id=context.context_id,
+        )
+        await task_updater.update_status(TaskState.canceled)
 
 
 async def create_grpc_server(
@@ -358,8 +589,14 @@ async def _run_agent(http_port: int, grpc_port: int) -> None:
         ],
     )
 
+    httpx_client = httpx.AsyncClient()
+    push_config_store = InMemoryPushNotificationConfigStore()
+    push_sender = BasePushNotificationSender(httpx_client, push_config_store)
     request_handler = DefaultRequestHandler(
-        agent_executor=V03AgentExecutor(), task_store=InMemoryTaskStore()
+        agent_executor=V03AgentExecutor(push_config_store=push_config_store),
+        task_store=InMemoryTaskStore(),
+        push_config_store=push_config_store,
+        push_sender=push_sender,
     )
 
     http_server = create_http_server(
@@ -376,6 +613,7 @@ async def _run_agent(http_port: int, grpc_port: int) -> None:
         logger.info('Shutting down...')
         http_server.should_exit = True
         await grpc_server.stop(5)
+        await httpx_client.aclose()
 
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, lambda: asyncio.create_task(shutdown()))

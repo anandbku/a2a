@@ -1,9 +1,11 @@
+import itertools
 import logging
 import socket
 import subprocess
 import sys
 
 from agents.python.v03.pyproto import instruction_pb2
+from test_suite.current import spawn_agent as spawn_agent_current
 from test_suite.go_v03 import spawn_agent as spawn_agent_go_v03
 from test_suite.go_v10 import spawn_agent as spawn_agent_go_v10
 from test_suite.python_v03 import spawn_agent as spawn_agent_python_v03
@@ -15,28 +17,13 @@ _AGENT_DEFS = {
     'python_v03': {'launcher': spawn_agent_python_v03},
     'go_v10': {'launcher': spawn_agent_go_v10},
     'python_v10': {'launcher': spawn_agent_python_v10},
+    'python_v10_2': {'launcher': spawn_agent_python_v10},
+    'current': {'launcher': spawn_agent_current},
 }
 
 
-_TRAVERSAL_FUNCTIONS = {}
 
 
-def register_traversal(name: str):
-    """Decorator to register a traversal function."""
-
-    def decorator(func):
-        _TRAVERSAL_FUNCTIONS[name] = func
-        return func
-
-    return decorator
-
-
-_SUPPORTED_TRANSPORTS_PER_SDK = {
-    'go_v03': {'jsonrpc', 'grpc'},
-    'python_v03': {'jsonrpc', 'grpc', 'http_json'},
-    'go_v10': {'jsonrpc', 'grpc'},
-    'python_v10': {'grpc', 'jsonrpc', 'http_json'},
-}
 
 _HOST = '127.0.0.1'
 
@@ -198,13 +185,20 @@ def _verify_eulerian_graph(
 
 
 def _traversal_to_instruction(
-    circuit: list[str], transport: str, streaming: bool = False
+    circuit: list[str],
+    transport: str,
+    streaming: bool = False,
+    behavior: str = 'send_message',
+    notification_server_url: str = '',
 ) -> tuple[instruction_pb2.Instruction, list[str]]:
     """Converts a circuit of SDK names into a nested A2A instruction.
 
     Args:
         circuit: Ordered list of SDK names representing the traversal path.
         transport: The transport protocol to use for hops.
+        streaming: Whether to use streaming.
+        behavior: The behavior to set in CallAgent.
+        notification_server_url: The URL of the notification server.
 
     Returns:
         tuple[instruction_pb2.Instruction, list[str]]: The nested instruction and trace tokens.
@@ -213,6 +207,8 @@ def _traversal_to_instruction(
     current_inst.return_response.response = (
         f'{_END_OF_TRAVERSAL_TOKEN}:{transport}'
     )
+    hold_task = behavior == 'resubscribe'
+    current_inst.return_response.hold_task = hold_task
     trace_tokens = []
 
     for i in range(len(circuit) - 2, -1, -1):
@@ -228,6 +224,7 @@ def _traversal_to_instruction(
         trace_tokens.append(trace_token)
         trace = hop.steps.instructions.add()
         trace.return_response.response = trace_token
+        trace.return_response.hold_task = hold_task
 
         call_step = hop.steps.instructions.add()
 
@@ -243,6 +240,21 @@ def _traversal_to_instruction(
         call_step.call_agent.streaming = streaming
         call_step.call_agent.instruction.CopyFrom(current_inst)
 
+        if behavior == 'push_notification':
+            call_step.call_agent.push_notification.CopyFrom(
+                instruction_pb2.PushNotificationBehavior(
+                    url=notification_server_url
+                )
+            )
+        elif behavior == 'send_message':
+            call_step.call_agent.send_message.CopyFrom(
+                instruction_pb2.SendMessageBehavior()
+            )
+        elif behavior == 'resubscribe':
+            call_step.call_agent.resubscribe.CopyFrom(
+                instruction_pb2.ResubscribeBehavior()
+            )
+
         current_inst = hop
 
     return current_inst, trace_tokens
@@ -251,10 +263,11 @@ def _traversal_to_instruction(
 def create_test_suite(  # noqa: PLR0913
     sdks: list[str],
     logger: logging.Logger,
-    traversal_name: str = 'euler',
     edges: list[str] | None = None,
     protocols: list[str] | None = None,
     streaming: bool = False,
+    behavior: str = 'send_message',
+    notification_server_url: str = '',
 ) -> tuple[
     instruction_pb2.Instruction,
     list[str],
@@ -264,9 +277,6 @@ def create_test_suite(  # noqa: PLR0913
     testing_instruction.steps.response_generator = (
         instruction_pb2.SeriesOfSteps.RESPONSE_GENERATOR_CONCAT
     )
-    traversal_function = _TRAVERSAL_FUNCTIONS.get(traversal_name)
-    if not traversal_function:
-        raise ValueError(f'Unknown traversal: {traversal_name}')
 
     parsed_edges = _parse_edge_strings(edges, sdks) if edges else None
 
@@ -276,7 +286,7 @@ def create_test_suite(  # noqa: PLR0913
 
     expected_end_tokens = []
     for transport in transports_to_test:
-        circuits = traversal_function(
+        circuits = _euler_traversal_with_hierholzer(
             sdks[0],
             sdks,
             transport,
@@ -284,7 +294,11 @@ def create_test_suite(  # noqa: PLR0913
         )
         for circuit in circuits:
             instruction_for_transport, trace_tokens = _traversal_to_instruction(
-                circuit, transport, streaming=streaming
+                circuit,
+                transport,
+                streaming=streaming,
+                behavior=behavior,
+                notification_server_url=notification_server_url,
             )
             expected_end_tokens.extend(
                 [*trace_tokens, f'{_END_OF_TRAVERSAL_TOKEN}:{transport}']
@@ -301,7 +315,6 @@ def create_test_suite(  # noqa: PLR0913
     )
 
 
-@register_traversal('euler')
 def _euler_traversal_with_hierholzer(
     current_sdk: str,
     all_sdks: list[str],
@@ -386,3 +399,88 @@ def _euler_traversal_with_hierholzer(
         circuits.append(comp_circuit)
 
     return circuits
+
+
+def _map_edges_to_subgraph(
+    original_edges: list[str], original_sdks: list[str], sub_sdks: list[str]
+) -> list[str]:
+    """Maps original edge strings to new indices in the sub_sdks subgraph."""
+    name_to_new_idx = {name: idx for idx, name in enumerate(sub_sdks)}
+    mapped_edges = []
+    expected_edge_parts = 2
+    for edge_str in original_edges:
+        parts = edge_str.split('->')
+        if len(parts) != expected_edge_parts:
+            raise ValueError(f'Invalid edge format: {edge_str}')
+        u_s, v_s = parts[0].strip(), parts[1].strip()
+        if not (u_s.isdigit() and v_s.isdigit()):
+            raise ValueError(f'Invalid edge format or index: {edge_str}')
+        u_idx, v_idx = int(u_s), int(v_s)
+        if u_idx < 0 or u_idx >= len(original_sdks) or v_idx < 0 or v_idx >= len(original_sdks):
+            raise ValueError(f'Invalid edge index: {edge_str}')
+
+        u_name = original_sdks[u_idx]
+        v_name = original_sdks[v_idx]
+
+        if u_name in name_to_new_idx and v_name in name_to_new_idx:
+            new_u = name_to_new_idx[u_name]
+            new_v = name_to_new_idx[v_name]
+            mapped_edges.append(f'{new_u}->{new_v}')
+
+    return mapped_edges
+
+
+def _get_valid_subgraphs(
+    sdks: list[str],
+    edges: list[str] | None,
+    behavior: str,
+    protocols: list[str] | None = None,
+    streaming: bool = False,
+) -> list[dict]:
+    """Generates all valid traversable induced subgraphs containing the root node of size >= 2."""
+    if not sdks:
+        return []
+
+    root = sdks[0]
+    remaining = sdks[1:]
+
+    valid_subgraphs = []
+
+    # Generate subsets of remaining nodes
+    for r in range(len(remaining) + 1):
+        for combo in itertools.combinations(remaining, r):
+            sub_sdks = [root] + list(combo)
+
+            if len(sub_sdks) < 2:
+                continue
+
+            # Map custom edges
+            new_edges = None
+            if edges is not None:
+                try:
+                    new_edges = _map_edges_to_subgraph(edges, sdks, sub_sdks)
+                except ValueError:
+                    continue
+
+            # Validate traversability
+            dummy_logger = logging.getLogger('test_suite.validation')
+            try:
+                create_test_suite(
+                    sdks=sub_sdks,
+                    logger=dummy_logger,
+                    edges=new_edges,
+                    protocols=protocols,
+                    streaming=streaming,
+                    behavior=behavior,
+                )
+            except ValueError:
+                # Invalid subgraph, skip
+                continue
+
+            valid_subgraphs.append({
+                'sdks': sub_sdks,
+                'edges': new_edges,
+            })
+
+    return valid_subgraphs
+

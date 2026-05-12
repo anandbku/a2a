@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"bytes"
 	"flag"
 	"fmt"
+	"io"
 	"iter"
-	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -18,12 +20,14 @@ import (
 
 	"itk/agents/go/v10/pb"
 
-	"github.com/a2aproject/a2a-go/a2a"
-	"github.com/a2aproject/a2a-go/a2aclient"
-	"github.com/a2aproject/a2a-go/a2aclient/agentcard"
-	"github.com/a2aproject/a2a-go/a2acompat/a2av0"
-	a2agrpc "github.com/a2aproject/a2a-go/a2agrpc/v1"
-	"github.com/a2aproject/a2a-go/a2asrv"
+	"github.com/a2aproject/a2a-go/v2/a2a"
+	"github.com/a2aproject/a2a-go/v2/a2aclient"
+	"github.com/a2aproject/a2a-go/v2/a2aclient/agentcard"
+	"github.com/a2aproject/a2a-go/v2/a2acompat/a2av0"
+	a2agrpc "github.com/a2aproject/a2a-go/v2/a2agrpc/v1"
+	"github.com/a2aproject/a2a-go/v2/a2asrv"
+	"github.com/a2aproject/a2a-go/v2/a2asrv/push"
+	"github.com/a2aproject/a2a-go/v2/log"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -34,7 +38,7 @@ type V10AgentExecutor struct{}
 
 func (e *V10AgentExecutor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
 	return func(yield func(a2a.Event, error) bool) {
-		log.Printf("Executing task %s", string(execCtx.TaskID))
+		log.Info(ctx, "Executing task", "taskId", string(execCtx.TaskID))
 
 		if execCtx.StoredTask == nil {
 			if !yield(a2a.NewSubmittedTask(execCtx, execCtx.Message), nil) {
@@ -48,23 +52,64 @@ func (e *V10AgentExecutor) Execute(ctx context.Context, execCtx *a2asrv.Executor
 
 		instruction, err := extractInstruction(execCtx.Message)
 		if err != nil {
-			log.Printf("Error: %v", err)
+			log.Error(ctx, "Error", err)
 			yield(a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart(err.Error())), nil)
 			return
 		}
 
 		results, err := e.handleInstruction(ctx, execCtx, instruction)
 		if err != nil {
-			log.Printf("Error handling instruction: %v", err)
+			log.Error(ctx, "Error handling instruction", err)
 			yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateFailed, nil), nil)
 			return
 		}
 
 		response := strings.Join(results, "\n")
-		if !yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCompleted, a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart(response))), nil) {
-			return
+		if shouldHold(instruction) {
+			log.Info(ctx, "Holding task as requested", "taskId", string(execCtx.TaskID))
+			
+			// Emitted event: response + task-finished
+			log.Info(ctx, "Emitting response and task-finished", "taskId", string(execCtx.TaskID))
+			if !yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateWorking, a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart(response+"\ntask-finished"))), nil) {
+				return
+			}
+			
+			ticker := time.NewTicker(2 * time.Second)
+			defer ticker.Stop()
+
+			for i := 0; i < 5; i++ {
+				select {
+				case <-ctx.Done():
+					log.Info(ctx, "Task cancelled, exiting hold loop", "taskId", string(execCtx.TaskID))
+					return
+				case <-ticker.C:
+					log.Info(ctx, "Emitting periodic status update", "taskId", string(execCtx.TaskID))
+					if !yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateWorking, nil), nil) {
+						return
+					}
+				}
+			}
+			log.Info(ctx, "Held task timed out, auto-completing", "taskId", string(execCtx.TaskID))
+		} else {
+			if !yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCompleted, a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart(response))), nil) {
+				return
+			}
 		}
 	}
+}
+
+func shouldHold(inst *pb.Instruction) bool {
+	if inst.GetReturnResponse() != nil && inst.GetReturnResponse().HoldTask {
+		return true
+	}
+	if inst.GetSteps() != nil {
+		for _, step := range inst.GetSteps().Instructions {
+			if shouldHold(step) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func extractInstruction(msg *a2a.Message) (*pb.Instruction, error) {
@@ -116,7 +161,7 @@ func (e *V10AgentExecutor) handleInstruction(ctx context.Context, execCtx *a2asr
 }
 
 func (e *V10AgentExecutor) handleCallAgent(ctx context.Context, call *pb.CallAgent) ([]string, error) {
-	log.Printf("Calling agent %s via %s", call.AgentCardUri, call.Transport)
+	log.Info(ctx, "Calling agent", "agentCardUri", call.AgentCardUri, "transport", call.Transport)
 
 	// 1. Resolve agent card
 	resolver := agentcard.NewResolver(nil)
@@ -128,13 +173,13 @@ func (e *V10AgentExecutor) handleCallAgent(ctx context.Context, call *pb.CallAge
 
 	// Print parsed card for debugging as requested
 	if cardJSON, mErr := json.MarshalIndent(card, "", "  "); mErr == nil {
-		log.Printf("Parsed Agent Card for %s:\n%s", call.AgentCardUri, string(cardJSON))
+		log.Write(ctx, slog.LevelDebug, "Parsed Agent Card", "agentCardUri", call.AgentCardUri, "card", string(cardJSON))
 	} else {
-		log.Printf("Warning: failed to marshal agent card for logging: %v", mErr)
+		log.Warn(ctx, "Failed to marshal agent card for logging", "error", mErr)
 	}
 
 	protocol := mapTransport(call.Transport)
-	log.Printf("Mapped transport: %s", protocol)
+	log.Info(ctx, "Mapped transport", "transport", protocol)
 
 	// 3. Find all matching interfaces from the card
 	matchedInterfaces := selectInterfaces(protocol, card)
@@ -143,17 +188,28 @@ func (e *V10AgentExecutor) handleCallAgent(ctx context.Context, call *pb.CallAge
 	}
 
 	// 4. Create client using a factory
-	// We instantiate a client through factory.CreateFromEndpoints
-	// to strictly enforce the transport protocol. a2aclient.NewFromCard
-	// seems to be using the first available transport if the specified one
-	// is not supported.
 	var factory *a2aclient.Factory
 	compatFactory := a2av0.NewJSONRPCTransportFactory(a2av0.JSONRPCTransportConfig{})
-	factory = a2aclient.NewFactory(
+	
+	clientOpts := []a2aclient.FactoryOption{
 		a2agrpc.WithGRPCTransport(grpc.WithTransportCredentials(insecure.NewCredentials())),
 		a2aclient.WithCompatTransport("0.3", a2a.TransportProtocolJSONRPC, compatFactory),
-		a2aclient.WithCompatTransport("", a2a.TransportProtocolJSONRPC, compatFactory),
-	)
+	}
+
+	if call.GetPushNotification() != nil {
+		url := call.GetPushNotification().GetUrl()
+		if url == "" {
+			return nil, fmt.Errorf("URL not specified in push_notification behavior")
+		}
+		clientOpts = append(clientOpts, a2aclient.WithConfig(a2aclient.Config{
+			PushConfig: &a2a.PushConfig{
+				URL:   fmt.Sprintf("%s/notifications", url),
+				Token: "itk-token",
+			},
+		}))
+	}
+
+	factory = a2aclient.NewFactory(clientOpts...)
 
 	client, err := factory.CreateFromEndpoints(ctx, matchedInterfaces)
 	if err != nil {
@@ -166,33 +222,126 @@ func (e *V10AgentExecutor) handleCallAgent(ctx context.Context, call *pb.CallAge
 	}
 
 	var responses []string
-	if call.Streaming {
+	if call.GetResubscribe() != nil {
+		return e.handleCallAgentWithResubscribe(ctx, client, wrappedMsg, call.AgentCardUri)
+	} else if call.Streaming {
 		events := client.SendStreamingMessage(ctx, &a2a.SendMessageRequest{Message: wrappedMsg})
 		for ev, err := range events {
 			if err != nil {
-				log.Printf("Error inside streaming call to %s: %v", call.AgentCardUri, err)
+				log.Error(ctx, "Error inside streaming call", err, "agentCardUri", call.AgentCardUri)
 				return nil, fmt.Errorf("streaming call failed to agent %s: %w", call.AgentCardUri, err)
 			}
-			responses = append(responses, extractResponses(ev)...)
+			responses = append(responses, extractResponses(ctx, ev)...)
 		}
 	} else {
 		result, err := client.SendMessage(ctx, &a2a.SendMessageRequest{
 			Message: wrappedMsg,
 		})
 		if err != nil {
-			log.Printf("Error sending message to %s: %v", call.AgentCardUri, err)
+			log.Error(ctx, "Error sending message", err, "agentCardUri", call.AgentCardUri)
 			return nil, fmt.Errorf("failed to send message to agent %s: %w", call.AgentCardUri, err)
 		}
-		responses = extractResponses(result)
+		responses = extractResponses(ctx, result)
 	}
 
-	log.Printf("Received responses from %s", call.AgentCardUri)
+	log.Info(ctx, "Received responses", "agentCardUri", call.AgentCardUri)
 	return responses, nil
 }
 
-func extractResponses(result any) []string {
+func (e *V10AgentExecutor) handleCallAgentWithResubscribe(ctx context.Context, client *a2aclient.Client, wrappedMsg *a2a.Message, agentCardUri string) ([]string, error) {
+	log.Info(ctx, "Executing re-subscribe behavior in client", "agentCardUri", agentCardUri)
+
+	initCtx, cancelInit := context.WithCancel(ctx)
+	defer cancelInit()
+
+	events := client.SendStreamingMessage(initCtx, &a2a.SendMessageRequest{Message: wrappedMsg})
+	var taskID string
+
+	for ev, err := range events {
+		if err != nil {
+			return nil, fmt.Errorf("initial call failed: %w", err)
+		}
+		switch r := ev.(type) {
+		case *a2a.Task:
+			taskID = string(r.ID)
+		case *a2a.TaskStatusUpdateEvent:
+			taskID = string(r.TaskID)
+		}
+		if taskID != "" {
+			break
+		}
+	}
+
+	cancelInit()
+	log.Info(ctx, "Disconnected from task, now re-subscribing", "taskId", taskID)
+
+	resubEvents := client.SubscribeToTask(ctx, &a2a.SubscribeToTaskRequest{ID: a2a.TaskID(taskID)})
+
+	var taskObj *a2a.Task
 	var responses []string
-	log.Printf("Extracting responses from result of type %T", result)
+	for ev, err := range resubEvents {
+		if err != nil {
+			return nil, fmt.Errorf("resubscribe failed: %w", err)
+		}
+		if r, ok := ev.(*a2a.Task); ok {
+			taskObj = r
+			for _, msg := range r.History {
+				if msg.Role == "ROLE_AGENT" || msg.Role == "agent" {
+					for _, part := range msg.Parts {
+						if t := part.Text(); t != "" {
+							t = strings.ReplaceAll(t, "task-finished", "")
+							responses = append(responses, t)
+							if strings.Contains(part.Text(), "task-finished") {
+								log.Info(ctx, "Found task-finished in history during loop, breaking.")
+								goto EndLoop
+							}
+						}
+					}
+				}
+			}
+		}
+		resps := extractResponses(ctx, ev)
+		if len(resps) > 0 {
+			for _, r := range resps {
+				t := r
+				t = strings.ReplaceAll(t, "task-finished", "")
+				responses = append(responses, t)
+				
+				if strings.Contains(r, "task-finished") {
+					log.Info(ctx, "Received task-finished after re-subscribe, breaking loop.")
+					goto EndLoop
+				}
+			}
+		}
+	}
+EndLoop:
+
+	if len(responses) == 0 && taskObj != nil {
+		log.Info(ctx, "Responses empty after loop, reading from history.")
+		for _, msg := range taskObj.History {
+			if msg.Role == "ROLE_AGENT" || msg.Role == "agent" {
+				for _, part := range msg.Parts {
+					if t := part.Text(); t != "" {
+						t = strings.ReplaceAll(t, "task-finished", "")
+						responses = append(responses, t)
+					}
+				}
+			}
+		}
+	}
+
+	log.Info(ctx, "Canceling task after retrieval", "taskId", taskID)
+	_, err := client.CancelTask(ctx, &a2a.CancelTaskRequest{ID: a2a.TaskID(taskID)})
+	if err != nil {
+		return nil, fmt.Errorf("failed to cancel task after retrieval: %w", err)
+	}
+
+	return responses, nil
+}
+
+func extractResponses(ctx context.Context, result any) []string {
+	var responses []string
+	log.Write(ctx, slog.LevelDebug, "Extracting responses", "type", fmt.Sprintf("%T", result))
 	switch r := result.(type) {
 	case *a2a.Message:
 		for _, part := range r.Parts {
@@ -201,7 +350,6 @@ func extractResponses(result any) []string {
 			}
 		}
 	case *a2a.Task:
-		// Check both Status.Message and History
 		if r.Status.Message != nil {
 			for _, part := range r.Status.Message.Parts {
 				if t := part.Text(); t != "" {
@@ -209,15 +357,7 @@ func extractResponses(result any) []string {
 				}
 			}
 		}
-		for _, msg := range r.History {
-			if msg.Role == a2a.MessageRoleAgent {
-				for _, part := range msg.Parts {
-					if t := part.Text(); t != "" {
-						responses = append(responses, t)
-					}
-				}
-			}
-		}
+
 	case *a2a.TaskStatusUpdateEvent:
 		if r.Status.Message != nil {
 			for _, part := range r.Status.Message.Parts {
@@ -227,14 +367,14 @@ func extractResponses(result any) []string {
 			}
 		}
 	default:
-		log.Printf("Warning: unexpected result type from SendMessage: %T", result)
+		log.Warn(ctx, "Unexpected result type from SendMessage", "type", fmt.Sprintf("%T", result))
 	}
 	return responses
 }
 
-func (e *V10AgentExecutor) Cancel(_ context.Context, execCtx *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
+func (e *V10AgentExecutor) Cancel(ctx context.Context, execCtx *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
 	return func(yield func(a2a.Event, error) bool) {
-		log.Printf("Cancel requested for task %s", string(execCtx.TaskID))
+		log.Info(ctx, "Cancel requested", "taskId", string(execCtx.TaskID))
 		yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCanceled, nil), nil)
 	}
 }
@@ -263,7 +403,6 @@ func mapTransport(t string) a2a.TransportProtocol {
 	}
 }
 
-
 func selectInterfaces(protocol a2a.TransportProtocol, card *a2a.AgentCard) []*a2a.AgentInterface {
 	var matched []*a2a.AgentInterface
 	for _, iface := range card.SupportedInterfaces {
@@ -275,18 +414,41 @@ func selectInterfaces(protocol a2a.TransportProtocol, card *a2a.AgentCard) []*a2
 	return matched
 }
 
+
+
 var httpPort = flag.Int("httpPort", 10102, "HTTP port")
 var grpcPort = flag.Int("grpcPort", 11002, "gRPC port")
 
-
 func main() {
 	if err := run(); err != nil {
-		log.Fatalf("Server session ended with error: %v", err)
+		slog.Error("Server session ended with error", "error", err)
+		os.Exit(1)
 	}
 }
 
 func run() error {
 	flag.Parse()
+
+	logLevelStr := os.Getenv("ITK_LOG_LEVEL")
+	if logLevelStr == "" {
+		logLevelStr = "INFO"
+	}
+	var level slog.Level
+	switch strings.ToUpper(logLevelStr) {
+	case "DEBUG":
+		level = slog.LevelDebug
+	case "INFO":
+		level = slog.LevelInfo
+	case "WARN":
+		level = slog.LevelWarn
+	case "ERROR":
+		level = slog.LevelError
+	default:
+		level = slog.LevelInfo
+	}
+	
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
+	slog.SetDefault(logger)
 
 	jsonRPCV0Addr := fmt.Sprintf("http://127.0.0.1:%d", *httpPort)
 
@@ -321,10 +483,16 @@ func run() error {
 		},
 	}
 
-	executor := &V10AgentExecutor{}
-	requestHandler := a2asrv.NewHandler(executor)
+	pushStore := push.NewInMemoryStore()
+	pushSender := push.NewHTTPPushSender(nil)
 
-	// Servers
+	executor := &V10AgentExecutor{}
+	requestHandler := a2asrv.NewHandler(
+		executor,
+		a2asrv.WithCallInterceptors(a2asrv.NewLoggingInterceptor(&a2asrv.LoggingConfig{LogPayload: true})),
+		a2asrv.WithPushNotifications(pushStore, pushSender),
+	)
+
 	mux := http.NewServeMux()
 	agentCardRoute := fmt.Sprintf("/jsonrpc%s", a2asrv.WellKnownAgentCardPath)
 	mux.Handle("/", a2av0.NewJSONRPCHandler(requestHandler))
@@ -336,32 +504,37 @@ func run() error {
 
 	httpServer := &http.Server{
 		Addr:              fmt.Sprintf(":%d", *httpPort),
-		Handler:           mux,
+		Handler:           loggingMiddleware(logger, mux),
 		ReadHeaderTimeout: 3 * time.Second,
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	ctx = log.AttachLogger(ctx, logger)
+
 	g, ctx := errgroup.WithContext(ctx)
 
 	g.Go(func() error {
 		serverType := "consolidated v1.0 & v0.3"
-		log.Printf("Starting HTTP server on 127.0.0.1:%d (%s)", *httpPort, serverType)
+		log.Info(ctx, "Starting HTTP server", "address", fmt.Sprintf("127.0.0.1:%d", *httpPort), "type", serverType)
 		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			return err
 		}
 		return nil
 	})
 
-	grpcServer := grpc.NewServer()
+	grpcServer := grpc.NewServer(
+		grpc.UnaryInterceptor(unaryLoggingInterceptor(logger)),
+		grpc.StreamInterceptor(streamLoggingInterceptor(logger)),
+	)
 	a2agrpc.NewHandler(requestHandler).RegisterWith(grpcServer)
 	g.Go(func() error {
 		lis, err := net.Listen("tcp", fmt.Sprintf(":%d", *grpcPort))
 		if err != nil {
 			return err
 		}
-		log.Printf("Starting gRPC server on 127.0.0.1:%d", *grpcPort)
+		log.Info(ctx, "Starting gRPC server", "address", fmt.Sprintf("127.0.0.1:%d", *grpcPort))
 		return grpcServer.Serve(lis)
 	})
 	g.Go(func() error {
@@ -370,10 +543,9 @@ func run() error {
 		return nil
 	})
 
-	// Wait for stop signal
 	g.Go(func() error {
 		<-ctx.Done()
-		log.Println("Shutting down servers...")
+		log.Info(ctx, "Shutting down servers")
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		return httpServer.Shutdown(shutdownCtx)
@@ -381,3 +553,35 @@ func run() error {
 
 	return g.Wait()
 }
+
+func loggingMiddleware(logger *slog.Logger, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var bodyBytes []byte
+		if r.Body != nil {
+			var err error
+			bodyBytes, err = io.ReadAll(r.Body)
+			if err != nil {
+				logger.Error("Failed to read request body", err)
+			} else {
+				r.Body = io.NopCloser(bytes.NewBuffer(bodyBytes))
+			}
+		}
+		logger.Info("Incoming request", "method", r.Method, "path", r.URL.Path, "remote", r.RemoteAddr, "body", string(bodyBytes))
+		next.ServeHTTP(w, r)
+	})
+}
+
+func unaryLoggingInterceptor(logger *slog.Logger) grpc.UnaryServerInterceptor {
+	return func(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
+		logger.Info("gRPC Unary Call", "method", info.FullMethod)
+		return handler(ctx, req)
+	}
+}
+
+func streamLoggingInterceptor(logger *slog.Logger) grpc.StreamServerInterceptor {
+	return func(srv interface{}, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+		logger.Info("gRPC Stream Call", "method", info.FullMethod)
+		return handler(srv, ss)
+	}
+}
+
