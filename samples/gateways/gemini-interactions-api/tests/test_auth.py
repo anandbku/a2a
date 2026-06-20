@@ -25,10 +25,11 @@ from unittest import mock
 import httpx
 import pytest
 
-from bridge import app, auth
-from bridge import runtime as runtime_mod
 from starlette import applications, authentication, middleware, responses, routing, testclient
 from starlette.middleware import authentication as auth_middleware
+
+from bridge import app, auth
+from bridge import runtime as runtime_mod
 
 
 def _conn(header: str | None) -> types.SimpleNamespace:

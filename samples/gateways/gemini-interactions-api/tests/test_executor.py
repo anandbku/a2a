@@ -35,9 +35,10 @@ import pydantic
 import pytest
 
 from a2a import types as a2a_types
+from google.protobuf import json_format
+
 from bridge import auth, config, executor, sessions
 from bridge import runtime as runtime_mod
-from google.protobuf import json_format
 
 
 if TYPE_CHECKING:

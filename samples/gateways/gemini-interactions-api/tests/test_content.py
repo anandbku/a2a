@@ -25,9 +25,10 @@ import httpx
 import pytest
 
 from a2a import types as a2a_types
+from google.protobuf import json_format
+
 from bridge import content
 from bridge import runtime as runtime_mod
-from google.protobuf import json_format
 
 
 class _FakeSigner:

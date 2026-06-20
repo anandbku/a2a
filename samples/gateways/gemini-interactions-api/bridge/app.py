@@ -27,7 +27,6 @@ from a2a.server import routes as a2a_routes
 from a2a.server import tasks as a2a_tasks
 from a2a.server.routes import common as a2a_routes_common
 from a2a.utils import constants as a2a_constants
-from cli import card
 from google.protobuf import json_format
 from starlette import applications, middleware, routing
 from starlette import exceptions as st_exceptions
@@ -39,6 +38,7 @@ from starlette.middleware import base as middleware_base
 
 from bridge import auth, config, executor
 from bridge import runtime as runtime_mod
+from cli import card
 
 
 if TYPE_CHECKING:

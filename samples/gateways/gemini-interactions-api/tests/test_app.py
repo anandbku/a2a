@@ -22,9 +22,10 @@ import json
 
 import pytest
 
+from starlette import testclient
+
 from bridge import app, auth, config
 from cli import card
-from starlette import testclient
 
 
 _AGENTS = json.dumps(

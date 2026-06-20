@@ -24,7 +24,6 @@ import sys
 
 from bridge import __main__ as bridge_main
 from bridge import config
-
 from cli import agents as agents_cmd
 from cli import authz as authz_cmd
 from cli import card, http, template

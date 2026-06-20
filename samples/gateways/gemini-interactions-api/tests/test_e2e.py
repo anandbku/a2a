@@ -40,10 +40,10 @@ import pytest
 
 from a2a import types as a2a_types
 from a2a.server.events import EventQueue
-from bridge import app, auth, config, executor, interactions
-from bridge import runtime as runtime_mod
 from starlette import testclient
 
+from bridge import app, auth, config, executor, interactions
+from bridge import runtime as runtime_mod
 from tests import conftest
 
 

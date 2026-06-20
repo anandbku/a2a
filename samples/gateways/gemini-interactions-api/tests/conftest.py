@@ -52,6 +52,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from a2a import types as a2a_types
+
 from bridge import runtime as runtime_mod
 
 

@@ -29,9 +29,9 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from a2a import types as a2a_types
-from bridge import sessions, stream
 from google.protobuf import json_format
 
+from bridge import sessions, stream
 from tests import conftest
 
 
